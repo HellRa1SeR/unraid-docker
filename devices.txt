@@ -1,0 +1,34 @@
+root@Prometheus:~# lsblk -o NAME,SIZE,MODEL,SERIAL,MOUNTPOINTS
+NAME          SIZE MODEL                  SERIAL                                                                               MOUNTPOINTS
+loop0       734.5M                                                                                                             /usr
+loop1       304.1M                                                                                                             /lib/firmware
+loop2          50G                                                                                                             /var/lib/docker/btrfs
+                                                                                                                               /var/lib/docker
+sda          14.3G SanDisk 3.2Gen1        0401d97ecfeb68d9f2c7623760d32b0d125f06416dbc38094368baed79ec2d2731850000000000000000 
+└─sda1       14.3G                                                                                                             /boot
+sdb          10.9T TOSHIBA MG07ACA12TEY   X0J0A0BQF9TG                                                                         
+└─sdb1       10.9T                                                                                                             
+sdc          10.9T HUH721212ALE601        AAH3WNMH                                                                             
+└─sdc1       10.9T                                                                                                             
+sdd           3.6T FIKWOT FX812 Pro 4TB   2036E4AD4061                                                                         
+└─sdd1        3.6T                                                                                                             
+sde          10.9T TOSHIBA MG07ACA12TEY   X0V0A036F9TG                                                                         
+└─sde1       10.9T                                                                                                             
+sdf          10.9T HUH721212ALE601        8CJDWGEE                                                                             
+└─sdf1       10.9T                                                                                                             
+sdg           3.6T FIKWOT FX812 Pro 4TB   2036E4AD4030                                                                         
+└─sdg1        3.6T                                                                                                             
+sdh          10.9T HUH721212ALE601        8CH1ZDKE                                                                             
+└─sdh1       10.9T                                                                                                             
+md1p1        10.9T                                                                                                             /mnt/disk1
+md2p1        10.9T                                                                                                             /mnt/disk2
+md3p1        10.9T                                                                                                             /mnt/disk3
+md4p1        10.9T                                                                                                             /mnt/disk4
+zram0           0B                                                                                                             
+nvme1n1       1.8T INTEL SSDPE2KX020T7K   PHLF916000892P0HGN                                                                   
+└─nvme1n1p1   1.8T                                                                                                             /mnt/dcache
+nvme0n1     238.5G INTEL SSDPEKKF256G7H   BTPY71410JQJ256D                                                                     
+└─nvme0n1p1 238.5G                                                                                                             
+nvme2n1     238.5G WDC WDS256G1X0C-00ENX0 171559802712                                                                         
+└─nvme2n1p1 238.5G                                                                                                             
+root@Prometheus:~# 
