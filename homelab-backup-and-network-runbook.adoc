@@ -1,0 +1,268 @@
+= Homelab 3-2-1 Backup & Network Architecture Runbook
+:author: Homelab Infrastructure Documentation
+:revdate: 2026-12-24
+:revnumber: 1.1
+:toc: left
+:toclevels: 3
+:icons: font
+:source-highlighter: rouge
+
+== 1. Executive Summary & Infrastructure Inventory
+
+This living document captures the hardware topology, network simplification plan, 3-2-1 backup architecture using **Backrest (Restic)**, operational standards, and future roadmap for the homelab environment.
+
+=== 1.1 Core Infrastructure Nodes
+
+[cols="1,1,2,2", options="header"]
+|===
+| Node / Service | IP / Endpoint | Hardware & OS | Role & Key Details
+
+| **Prometheus** (Main Server)
+| `10.0.40.2`
+| ASRock B760M-C R2.0, Intel Core i3-14100, 8× SATA ports (full), Unraid OS
+| Primary application & media server hosting `/music` (`~185 GiB` on `dcache`), `/immich` (`~634 GiB` internal + `Wedding Pictures` external library), Backrest container, and local `/backup` share.
+
+| **Clonos** (Local Backup NAS)
+| `10.0.40.4`
+| ASRock B760M-C R2.0, Intel Core i3-14100, TrueNAS SCALE
+| Dedicated local network backup target (`storage/backup` ZFS pool, `~10.77 TiB` available).
+
+| **Hetzner BX11** (Offsite Cloud)
+| `uXXXXXX.your-storagebox.de` (Port `23`)
+| Hetzner Storage Box BX11 (`1 TB` / `~931 GiB`), Falkenstein (`FSN1`)
+| Encrypted offsite disaster-recovery storage via SFTP (`backups/`).
+
+| **Core Switch**
+| Management VLAN
+| Ubiquiti UniFi Switch Pro Max 24
+| Main network backbone (1 GbE & 8× 2.5 GbE ports, 2× 10G SFP+ uplinks).
+|===
+
+---
+
+== 2. Immediate Action Plan: Network Simplification (10GbE NIC Removal)
+
+=== 2.1 Architectural Decision
+* **Decision:** Remove and sell both **Mellanox ConnectX-4 Lx** (`MT27710`) 10GbE SFP28 PCIe cards from **Prometheus** and **Clonos**, and transition both servers to their onboard **1 GbE (Realtek RTL8111H)** motherboard ports.
+* **Rationale:**
+  * Preserves scarce PCIe slots on both ASRock B760M-C R2.0 motherboards for future storage expansion (e.g., ASM1166 SATA controller or HBA).
+  * Eliminates ~14–24W of continuous 24/7 idle power draw across the two servers and improves Intel CPU C-state residency.
+  * Weekly incremental Restic backups are small and complete quickly over 1 GbE during overnight maintenance windows.
+  * Optional zero-PCIe upgrade path remains available via an inexpensive USB 3.0/USB-C 2.5 GbE adapter (`Realtek RTL8156B`) plugged into the UniFi Switch Pro Max 24's 2.5 GbE ports if ever needed.
+
+=== 2.2 Step-by-Step Removal & Verification Checklist
+
+==== Phase A: Prometheus (`10.0.40.2` — Unraid)
+* [ ] **Step 1:** Plug a Cat6 patch cable from the **UniFi Switch Pro Max 24** into the **onboard RJ45 port** on Prometheus's ASRock B760M-C R2.0 motherboard.
+* [ ] **Step 2:** Open Unraid WebUI -> **Settings -> Network Settings**.
+* [ ] **Step 3:** Verify the onboard NIC (`eth0` / Realtek RTL8111H) shows link up at **1000 Mbps, full duplex**.
+* [ ] **Step 4:** Confirm `eth0` is the sole/active member of bridge `br0` with static IP `10.0.40.2/24` and that the Mellanox interface has no IP assigned and is not in `br0` (if the Mellanox interface was previously `eth0`, reassign **Interface Rules** so the onboard NIC is `eth0` and **reboot** to apply).
+* [ ] **Step 5:** Disconnect the SFP+ DAC/transceiver from the ConnectX-4 Lx card while running, and verify WebUI (`http://10.0.40.2`), Docker containers, and internet access remain responsive.
+* [ ] **Step 6:** Perform a clean shutdown of Prometheus, physically remove the ConnectX-4 Lx PCIe card, boot back up, and verify `10.0.40.2` comes online cleanly.
+
+==== Phase B: Clonos (`10.0.40.4` — TrueNAS SCALE)
+* [ ] **Step 1:** Plug a Cat6 patch cable from the **UniFi Switch Pro Max 24** into the **onboard RJ45 port** on Clonos's ASRock B760M-C R2.0 motherboard.
+* [ ] **Step 2:** Open TrueNAS SCALE WebUI -> **Network -> Interfaces**.
+* [ ] **Step 3:** Verify the onboard `enp...` interface shows link up (`UP`, `1000Mb/s`).
+* [ ] **Step 4:** Remove the static IP alias **`10.0.40.4/24`** from the Mellanox interface (`enp5s0f0` / similar) **and** add **`10.0.40.4/24`** to the onboard interface in the **same pending configuration batch** (TrueNAS SCALE rejects two interfaces on the same subnet).
+* [ ] **Step 5:** Click **Test Changes** -> reconnect to `http://10.0.40.4` -> click **Save Changes**.
+* [ ] **Step 6:** Disconnect the SFP+ DAC/transceiver from Clonos's ConnectX-4 Lx card, verify WebUI and shares remain accessible, shut down Clonos cleanly, physically remove the PCIe card, and boot back up.
+
+---
+
+== 3. 3-2-1 Backup Architecture (Backrest / Restic)
+
+=== 3.1 Visual Topology & Weekly Data Flow
+
+[source,text]
+----
++------------------------------------------------------------------------------+
+|                     PROMETHEUS (10.0.40.2) -- Unraid Main                    |
+|                                                                              |
+|  [Source Shares (Mounted Read-Only into Backrest as /backup/...)]            |
+|   |-- /mnt/user/music   (185 GiB, on dcache) --> /backup/music               |
+|   +-- /mnt/user/immich  (634 GiB*, on array) --> /backup/immich              |
+|       (*excludes **/thumbs/** & **/encoded-video/**; includes DB dumps)      |
+|                                      |                                       |
+|                                      v                                       |
+|                     +---------------------------------+                      |
+|                     |   BACKREST (Restic Engine)      |                      |
+|                     |   6 Isolated Repos & 6 Plans    |                      |
+|                     +---------------------------------+                      |
++-----------------------|--------------|--------------|------------------------+
+                        |              |              |
+        +---------------+              |              +---------------+
+        v (Tier 1: Local Array)        v (Tier 2: LAN NAS)            v (Tier 3: Offsite)
++---------------------------+  +---------------------------+  +---------------------------+
+|  PROMETHEUS /backup Share |  |    CLONOS (10.0.40.4)     |  |   HETZNER BX11 (FSN1)     |
+|  /mnt/user/backup/        |  |    TrueNAS SCALE (SFTP)   |  |   uXXXXXX.your-storagebox |
+|   restic-repos/           |  |    /mnt/storage/backup/   |  |   backups/                |
+|                           |  |                           |  |                           |
+|  * array-music            |  |  * clonos-music           |  |  * hetzner-music          |
+|    (/repos/music)         |  |    (.../files/music)      |  |    (:backups/music)       |
+|  * array-immich           |  |  * clonos-immich          |  |  * hetzner-immich         |
+|    (/repos/immich)        |  |    (.../photos)           |  |    (:backups/immich)      |
+|                           |  |                           |  |                           |
+|  Sat/Sun @ 02:00 AM       |  |  Sat/Sun @ 03:30 AM       |  |  Sat/Sun @ 05:00 AM       |
+|  Retention: 8W / 12M      |  |  Retention: 8W / 12M      |  |  Retention: 4W / 6M       |
++---------------------------+  +---------------------------+  +---------------------------+
+----
+
+=== 3.2 Backrest Container Volume Mappings
+
+[cols="2,1,1,2", options="header"]
+|===
+| Host Path (Prometheus) | Container Path | Mode | Purpose
+
+| `/mnt/user/appdata/backrest`
+| `/config`
+| Read-Write
+| Backrest `config.json`, SQLite state, and `/config/ssh/` keys (`hetzner_ed25519`, `known_hosts`)
+
+| `/mnt/user/backup/restic-repos`
+| `/repos`
+| Read-Write
+| Local Tier 1 Restic repositories (`array-music`, `array-immich`)
+
+| `/mnt/user/music`
+| `/backup/music`
+| Read-Only
+| Source music library (`dcache`)
+
+| `/mnt/user/immich`
+| `/backup/immich`
+| Read-Only
+| Source Immich library & DB dumps (array)
+|===
+
+=== 3.3 Repository & Backup Plan Matrix
+
+[cols="1,1,1,2,1,1", options="header"]
+|===
+| Plan Name | Source Path (Container) | Repository ID | Destination URI / Path | Schedule (Local) | Retention Policy
+
+| `music-local`
+| `/backup/music`
+| `array-music`
+| `/repos/music`
+| `0 2 * * 6` (Sat 02:00)
+| 8 Weekly, 12 Monthly
+
+| `music-clonos`
+| `/backup/music`
+| `clonos-music`
+| `sftp:truenas_admin@10.0.40.4:/mnt/storage/backup/files/music`
+| `30 3 * * 6` (Sat 03:30)
+| 8 Weekly, 12 Monthly
+
+| `music-hetzner`
+| `/backup/music`
+| `hetzner-music`
+| `sftp:uXXXXXX@uXXXXXX.your-storagebox.de:backups/music`
+| `0 5 * * 6` (Sat 05:00)
+| 4 Weekly, 6 Monthly
+
+| `immich-local`
+| `/backup/immich`
+| `array-immich`
+| `/repos/immich`
+| `0 2 * * 0` (Sun 02:00)
+| 8 Weekly, 12 Monthly
+
+| `immich-clonos`
+| `/backup/immich`
+| `clonos-immich`
+| `sftp:truenas_admin@10.0.40.4:/mnt/storage/backup/photos`
+| `30 3 * * 0` (Sun 03:30)
+| 8 Weekly, 12 Monthly
+
+| `immich-hetzner`
+| `/backup/immich`
+| `hetzner-immich`
+| `sftp:uXXXXXX@uXXXXXX.your-storagebox.de:backups/immich`
+| `0 5 * * 0` (Sun 05:00)
+| 4 Weekly, 6 Monthly
+|===
+
+NOTE: For initial seed backups (`185 GiB` / `634 GiB`), run plans sequentially outside the weekly cron window so multi-hour initial transfers do not overlap on array I/O or SFTP connections.
+
+=== 3.4 Standard SFTP Flags for Backrest Repositories
+
+* **Clonos (`10.0.40.4`):** (reuses `/config/ssh/hetzner_ed25519` for key-based auth)
++
+[source,text]
+----
+--option=sftp.args='-oBatchMode=yes -i /config/ssh/hetzner_ed25519 -oUserKnownHostsFile=/config/ssh/known_hosts'
+----
+
+* **Hetzner BX11 (`Port 23`):** (BX11 allows max 10 concurrent SSH/SFTP sessions; do not run `hetzner-music` and `hetzner-immich` concurrently with `sftp.connections=8`)
++
+[source,text]
+----
+--option=sftp.connections=8 --option=sftp.args='-oBatchMode=yes -p 23 -i /config/ssh/hetzner_ed25519 -oUserKnownHostsFile=/config/ssh/known_hosts'
+----
+
+---
+
+== 4. Standards & Operational Best Practices
+
+=== 4.1 Repository Isolation & Encryption
+* **One Repository Per Workload Per Destination:** Keep all 6 repositories strictly separate so Restic exclusive locks (`prune`/`check`) never collide and blast radius is isolated.
+* **Offline Credential Escrow:** Store all Restic repository encryption passwords, `/mnt/user/appdata/backrest/config.json`, and `/mnt/user/appdata/backrest/ssh/hetzner_ed25519` in an offline password manager or printed recovery kit. Without the password, snapshots on Clonos and Hetzner are unrecoverable.
+* **SFTP over SMB for Clonos:** Use SFTP (`truenas_admin@10.0.40.4`) rather than SMB mounts to avoid stale mount drops and file-locking errors.
+
+=== 4.2 Immich & Array Power Efficiency
+* **Exclude Regenerable Caches:** Every Immich plan must exclude `**/thumbs/**` and `**/encoded-video/**` to save storage space and upload bandwidth.
+* **Database Dump Sequencing:** Schedule Immich's internal database dump (`Administration -> Jobs`) for **01:00 AM** so a fresh `.sql.gz` dump is always captured by the `02:00`, `03:30`, and `05:00` backup runs.
+* **Disk Spin-Down Alignment:** Keeping `/music` on `dcache` and batching weekly array backups on Saturday/Sunday mornings lets Unraid array disks remain spun down throughout the week.
+
+=== 4.3 Capacity Management, Pruning & Verification
+* **Hetzner 1 TB (`~931 GiB`) Quota Guardrail:**
+  * Current footprint: `185 GiB` (Music) + `634 GiB` (Immich internal) = `819 GiB` (`~112 GiB` headroom).
+  * **Quota Behavior:** If Hetzner reaches 100% capacity, new uploads fail safely with an SFTP quota error without deleting or corrupting existing snapshots. Keep at least `50–100 GiB` free so Restic `prune` has temporary repacking headroom.
+* **Prune & Integrity Check Schedule (Staggered):**
+  * **Prune Policy:** Run monthly with `Max Unused After Prune: 10%` — stagger Music repos (`0 8 1 * *`, 1st at 08:00) and Immich repos (`0 8 2 * *`, 2nd at 08:00) to avoid array I/O contention and Hetzner's 10-connection SSH/SFTP limit.
+  * **Check Policy:** Run monthly with `--read-data-subset=5%` to verify packfile integrity — stagger Music repos (`0 9 15 * *`, 15th at 09:00) and Immich repos (`0 9 16 * *`, 16th at 09:00).
+* **Quarterly Disaster Recovery Drill:** Once per quarter, use Backrest's **Browse / Restore** UI to restore a random photo and `.sql.gz` database dump from both **Clonos** and **Hetzner** to `/tmp`, verifying decryption and file integrity.
+
+---
+
+== 5. Master TODO List & Future Roadmap
+
+=== 5.1 Immediate TODOs (Current Sprint)
+* [ ] **Step 1 — NIC Removal Test (Prometheus):** Verify `eth0` onboard 1 GbE link on `10.0.40.2`, remove Mellanox ConnectX-4 Lx card, and confirm stability.
+* [ ] **Step 2 — NIC Removal Test (Clonos):** Migrate `10.0.40.4/24` to onboard 1 GbE interface, remove Mellanox ConnectX-4 Lx card, and list both cards for sale.
+* [ ] **Step 3 — Wire Up Clonos SSH/SFTP:** Enable SSH service on Clonos, add `hetzner_ed25519.pub` to `truenas_admin` Authorized Keys, and run `ssh-keyscan 10.0.40.4 >> /mnt/user/appdata/backrest/ssh/known_hosts` on Prometheus.
+* [ ] **Step 4 — Configure Remaining Backrest Repos & Plans:** Create `array-music`, `array-immich`, `clonos-music`, `clonos-immich`, and `hetzner-immich` repositories and verify initial syncs.
+* [ ] **Step 5 — Measure `Wedding Pictures` External Library:** Run `du -sh "/mnt/user/images/Wedding Pictures"` on Prometheus to determine exact size.
+
+=== 5.2 Near-Term Expansion Plans
+* [ ] **Offsite Storage Scaling (When `Wedding Pictures` + Immich Exceeds ~850 GiB):**
+  * **Option A (Recommended):** Provision a **second Hetzner BX11 (`1 TB`, `€3.20/mo`)** dedicated solely to `hetzner-immich` (keeping `hetzner-music` isolated on the first BX11; total `€6.40/mo` for 2 TB vs. `€10.90/mo` for a 5 TB BX21).
+  * **Option B:** Move `hetzner-music` (`185 GiB`) to **Backblaze B2** (`~$1.11/mo`) and dedicate the entire existing BX11 to Immich + `Wedding Pictures`.
+* [ ] **Prometheus SATA Port Expansion:**
+  * Install a 6-port **ASM1166 PCIe SATA expansion card** (e.g., SilverStone ECS06 or 10Gtek ASM1166) in the freed PCIe slot to expand beyond the 8 onboard SATA ports while preserving deep CPU C-states and drive spin-down.
+* [ ] **Hardware Troubleshooting & Maintenance:**
+  * Replace degraded SATA/power cabling on hot-swap bays experiencing UDMA CRC errors on Fikwot SATA SSDs.
+
+=== 5.3 Long-Term Homelab Roadmap
+* [ ] **Out-of-Band Management (IP KVM):** Deploy wired **JetKVM Mini 3-pack** (`$99`) paired with smart outlets across **Prometheus**, **Clonos**, and the **Home Assistant OS** node in the server rack for remote BIOS access and hard power resets.
+* [ ] **Infrastructure-as-Code / Resilience:** Automate Unraid Docker XML and Appdata configuration backups (`terraform`-style reproducibility) and document full bare-metal recovery steps.
+* [ ] **Optional 2.5 GbE Upgrade (Zero PCIe Slots):** If faster LAN transfers are ever desired, add USB 3.0/USB-C `RTL8156B` 2.5 GbE adapters to connect Prometheus and Clonos to the UniFi Switch Pro Max 24's 2.5 GbE ports.
+
+---
+
+== 6. Change Log
+
+[cols="1,1,3", options="header"]
+|===
+| Date | Version | Summary of Changes
+
+| 2026-12-24
+| `1.0`
+| Initial architecture documentation covering 3-2-1 Backrest plan (Prometheus, Clonos, Hetzner BX11), 10GbE NIC removal plan, standards, and future roadmap.
+
+| 2026-12-24
+| `1.1`
+| Fixed `clonos-immich` typo and AsciiDoc checklist syntax; added Backrest volume mappings, Unraid/TrueNAS cutover safeguards, Hetzner 10-connection concurrency notes, and staggered prune/check schedules.
+|===
